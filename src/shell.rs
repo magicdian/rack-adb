@@ -39,11 +39,7 @@ pub fn detect_shell(explicit: Option<&str>, config_default: Option<&str>) -> She
     ShellKind::Zsh
 }
 
-pub fn launch_shell(
-    adb: &Adb,
-    shell_kind: ShellKind,
-    transport: Option<&ResolvedTransport>,
-) -> Result<()> {
+pub fn launch_shell(adb: &Adb, shell_kind: ShellKind, initial_alias: Option<&str>) -> Result<()> {
     let radb_exe = std::env::current_exe().context("failed to resolve current executable path")?;
     let temp = tempfile::tempdir().context("failed to create temporary shell workspace")?;
     let shim_dir = temp.path().join("bin");
@@ -55,7 +51,7 @@ pub fn launch_shell(
         adb.path(),
         &radb_exe,
         &shim_dir,
-        transport,
+        initial_alias,
     )?;
     let status = match shell_kind {
         ShellKind::Bash => launch_bash(&temp, &init_path),
@@ -70,8 +66,7 @@ pub fn launch_shell(
 
 pub fn activation_snippet(transport: &ResolvedTransport) -> String {
     let mut script = String::new();
-    script.push_str("RADB_CLEAR_FORWARD=1\n");
-    script.push_str("unset RADB_FORWARD_LOCAL_PORT RADB_FORWARD_UPSTREAM\n");
+    script.push_str("unset RADB_FORWARD_RUNTIME_KEY RADB_FORWARD_LOCAL_PORT RADB_FORWARD_REMOTE_PORT RADB_FORWARD_UPSTREAM\n");
     script.push_str(&format!(
         "export RADB_ACTIVE_ALIAS={}\n",
         sh_quote(&transport.alias)
@@ -87,8 +82,16 @@ pub fn activation_snippet(transport: &ResolvedTransport) -> String {
 
     if let Some(forward) = &transport.forward {
         script.push_str(&format!(
+            "export RADB_FORWARD_RUNTIME_KEY={}\n",
+            sh_quote(&forward.key)
+        ));
+        script.push_str(&format!(
             "export RADB_FORWARD_LOCAL_PORT={}\n",
             forward.local_port
+        ));
+        script.push_str(&format!(
+            "export RADB_FORWARD_REMOTE_PORT={}\n",
+            forward.remote_port
         ));
         script.push_str(&format!(
             "export RADB_FORWARD_UPSTREAM={}\n",
@@ -101,7 +104,7 @@ pub fn activation_snippet(transport: &ResolvedTransport) -> String {
 }
 
 pub fn deactivate_snippet() -> &'static str {
-    "unset RADB_ACTIVE_ALIAS RADB_ACTIVE_TARGET RADB_ACTIVE_KIND RADB_FORWARD_LOCAL_PORT RADB_FORWARD_UPSTREAM\n__radb_update_prompt\n"
+    "unset RADB_ACTIVE_ALIAS RADB_ACTIVE_TARGET RADB_ACTIVE_KIND RADB_FORWARD_RUNTIME_KEY RADB_FORWARD_LOCAL_PORT RADB_FORWARD_REMOTE_PORT RADB_FORWARD_UPSTREAM\n__radb_update_prompt\n"
 }
 
 pub fn completion_items(config: &RadbConfig, adb: &Adb, with_status: bool) -> Result<Vec<String>> {
@@ -137,7 +140,7 @@ fn write_init_script(
     adb_path: &Path,
     radb_exe: &Path,
     shim_dir: &Path,
-    transport: Option<&ResolvedTransport>,
+    initial_alias: Option<&str>,
 ) -> Result<PathBuf> {
     let init_path = temp.path().join("radb_init.sh");
     let mut script = String::new();
@@ -149,6 +152,19 @@ fn write_init_script(
     script.push_str(&format!(
         "export PATH={}:$PATH\n",
         sh_quote(&shim_dir.display().to_string())
+    ));
+    script.push_str("export RADB_SHELL_PID=${RADB_SHELL_PID:-$$}\n");
+    script.push_str(&format!(
+        r#"
+if [ -z "${{RADB_SESSION_ID:-}}" ]; then
+  RADB_SESSION_ID="$("{radb}" __internal-session-id 2>/dev/null || true)"
+  if [ -z "${{RADB_SESSION_ID:-}}" ]; then
+    RADB_SESSION_ID="radb-${{RADB_SHELL_PID}}"
+  fi
+  export RADB_SESSION_ID
+fi
+"#,
+        radb = radb_exe.display()
     ));
 
     script.push_str(
@@ -175,10 +191,20 @@ __radb_update_prompt() {
 "#,
     );
 
-    if let Some(transport) = transport {
-        script.push_str(&activation_snippet(transport));
+    if let Some(alias) = initial_alias {
+        script.push_str(&format!(
+            r#"
+if ! eval "$("{radb}" __internal-activate {alias})"; then
+  echo "failed to activate alias {raw_alias}" >&2
+  exit 1
+fi
+"#,
+            radb = radb_exe.display(),
+            alias = sh_quote(alias),
+            raw_alias = alias
+        ));
     } else {
-        script.push_str("unset RADB_ACTIVE_ALIAS RADB_ACTIVE_TARGET RADB_ACTIVE_KIND RADB_FORWARD_LOCAL_PORT RADB_FORWARD_UPSTREAM\n");
+        script.push_str("unset RADB_ACTIVE_ALIAS RADB_ACTIVE_TARGET RADB_ACTIVE_KIND RADB_FORWARD_RUNTIME_KEY RADB_FORWARD_LOCAL_PORT RADB_FORWARD_REMOTE_PORT RADB_FORWARD_UPSTREAM\n");
         script.push_str("__radb_update_prompt\n");
     }
 
@@ -352,7 +378,9 @@ mod tests {
             kind: "tcp-forward".to_string(),
             resolved_target: "127.0.0.1:6100".to_string(),
             forward: Some(ForwardRuntime {
+                key: "runtime-key".to_string(),
                 upstream_target: "R3CT30XXXX".to_string(),
+                remote_port: 5555,
                 local_port: 6100,
             }),
         };

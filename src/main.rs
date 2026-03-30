@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -51,6 +52,8 @@ enum Commands {
         #[arg(long)]
         with_status: bool,
     },
+    #[command(name = "__internal-session-id", hide = true)]
+    InternalSessionId,
 }
 
 fn main() {
@@ -75,6 +78,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(Commands::InternalComplete { with_status }) => cmd_internal_complete(with_status),
+        Some(Commands::InternalSessionId) => cmd_internal_session_id(),
         None => cmd_enter_shell(cli.alias.as_deref(), cli.shell.as_deref()),
     }
 }
@@ -103,11 +107,7 @@ fn cmd_enter_shell(alias: Option<&str>, shell_override: Option<&str>) -> Result<
     let adb = Adb::new(&config.adb_path);
     let shell_kind = detect_shell(shell_override, config.default_shell.as_deref());
 
-    let transport = alias
-        .map(|value| resolve_alias_transport(&config, value, &adb))
-        .transpose()?;
-
-    launch_shell(&adb, shell_kind, transport.as_ref())?;
+    launch_shell(&adb, shell_kind, alias)?;
     Ok(())
 }
 
@@ -140,6 +140,16 @@ fn cmd_internal_complete(with_status: bool) -> Result<()> {
     for line in lines {
         println!("{line}");
     }
+    Ok(())
+}
+
+fn cmd_internal_session_id() -> Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let nonce: u64 = rand::random();
+    println!("radb-{now:x}-{nonce:016x}");
     Ok(())
 }
 

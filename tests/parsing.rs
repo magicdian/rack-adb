@@ -42,7 +42,9 @@ fn shell_activation_snippet_contains_runtime_exports() {
         kind: "tcp-forward".to_string(),
         resolved_target: "127.0.0.1:6100".to_string(),
         forward: Some(ForwardRuntime {
+            key: "runtime-key".to_string(),
             upstream_target: "R3CT30XXXX".to_string(),
+            remote_port: 5555,
             local_port: 6100,
         }),
     };

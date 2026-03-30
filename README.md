@@ -76,13 +76,21 @@ serial = "R3CT30XXXX"
 
 When a `tcp-forward` alias is activated:
 
-1. Resolve and connect upstream if needed
-2. Allocate random local port
-3. Run `adb -s <upstream> forward tcp:<local> tcp:<remote_port>`
-4. Run `adb connect 127.0.0.1:<local>`
-5. Use `127.0.0.1:<local>` as active target
+1. Resolve and connect upstream if needed.
+2. Resolve a stable runtime key from `via + remote_port`.
+3. Reuse an existing healthy shared runtime (`127.0.0.1:<local>`) when available.
+4. If the matched localhost target is `offline`, run `adb disconnect 127.0.0.1:<local>` first, then attempt reconnect.
+5. Only when reuse/recovery fails, allocate a new local port and create:
+   - `adb -s <upstream> forward tcp:<local> tcp:<remote_port>`
+   - `adb connect 127.0.0.1:<local>`
+6. Use the shared `127.0.0.1:<local>` as active target.
 
-On alias switch or shell exit, `radb` performs best-effort cleanup:
+`tcp-forward` runtime state is stored outside `radb.toml` under user runtime data
+(for example macOS `~/Library/Application Support/radb/runtime/forwards`).
 
-- `adb disconnect 127.0.0.1:<local>`
-- `adb -s <upstream> forward --remove tcp:<local>`
+On alias switch or shell exit, `radb` now performs owner/release cleanup:
+
+- Current shell owner is released from the shared runtime.
+- `adb disconnect 127.0.0.1:<local>` and
+  `adb -s <upstream> forward --remove tcp:<local>`
+  run only when the current shell is the last live owner.
