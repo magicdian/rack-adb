@@ -1,0 +1,46 @@
+## ADDED Requirements
+
+### 需求:系统必须提供带环境标识的 shim shell
+系统必须支持进入 `radb` 空环境和 alias 环境，并在交互式 shell prompt 中显示当前 `radb` 上下文。
+
+#### 场景:进入空环境
+- **当** 用户执行不带 alias 的 `radb`
+- **那么** 系统必须启动一个带 `radb` 上下文的交互式子 shell
+- **那么** shell prompt 必须显示空环境前缀，例如 `(radb)`
+
+#### 场景:进入 alias 环境
+- **当** 用户执行 `radb test_dev_1`
+- **那么** 系统必须启动一个绑定到 `test_dev_1` 的交互式子 shell
+- **那么** shell prompt 必须显示 `(radb:test_dev_1)` 一类的 alias 前缀
+
+### 需求:alias 环境中的 adb 命令必须默认作用于当前 target
+当 alias 环境处于激活状态时，系统必须让未显式指定 target 的 `adb` 命令默认作用于当前 alias 解析出的真实 target。
+
+#### 场景:在 alias 环境中执行 adb shell
+- **当** 用户已进入 `test_dev_1` alias 环境并执行 `adb shell`
+- **那么** 系统必须将该命令等效执行为 `adb -s <resolved_target> shell`
+
+#### 场景:在 alias 环境中执行带显式 target 的 adb 命令
+- **当** 用户在 alias 环境中执行已显式包含 `-s`、`-d`、`-e` 或 `-t` 的 `adb` 命令
+- **那么** 系统必须保留用户显式指定的 target 语义，不重复注入当前 alias target
+
+### 需求:alias 环境中的 adb devices 必须仅显示当前 target
+当 alias 环境处于激活状态时，`adb devices` 与 `adb devices -l` 的输出必须仅保留当前 alias 对应的真实 target 信息。
+
+#### 场景:查看 alias 环境中的 devices 列表
+- **当** 用户在 `test_dev_1` alias 环境中执行 `adb devices`
+- **那么** 输出必须只显示 `test_dev_1` 当前解析出的真实 target
+- **那么** 输出中的 target 标识必须保持真实 serial 或真实 `ip:port`，而不是用 alias 替换
+
+### 需求:系统必须提供 chdev 切换命令与状态感知 completion
+系统必须在 shim shell 中注入 `chdev`，用于切换 alias，并在支持的 shell 中提供带状态信息的 completion。
+
+#### 场景:在当前 shell 中切换 alias
+- **当** 用户在 shim shell 中执行 `chdev test_dev_2`
+- **那么** 系统必须在当前 shell 会话中切换到 `test_dev_2`
+- **那么** shell prompt 必须同步更新为新 alias 前缀
+
+#### 场景:请求 chdev completion
+- **当** 用户在支持 completion 的 shell 中请求 `chdev` 的补全建议
+- **那么** 系统必须返回可选 alias 列表
+- **那么** 系统必须在补全展示中包含设备当前状态信息，例如 `online`、`offline` 或 `not-connected`
