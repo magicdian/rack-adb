@@ -1,0 +1,4 @@
+List of devices attached
+R3CT30XXXX	device product:foo model:bar transport_id:1
+192.168.10.23:5555	device product:baz transport_id:2
+127.0.0.1:6100	device transport_id:3

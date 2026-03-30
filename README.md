@@ -1,0 +1,88 @@
+# radb
+
+`radb` wraps ADB transport details into named device contexts and gives you a shim shell workflow:
+
+- Empty environment: `radb`
+- Alias environment: `radb <alias>`
+- First-time setup: `radb setup`
+
+## Setup
+
+Run:
+
+```bash
+radb setup
+```
+
+`radb setup` will:
+
+1. Discover `adb` from `PATH`
+2. Create a versioned config file at:
+   - macOS: `~/Library/Application Support/radb/radb.toml`
+   - Linux: `${XDG_CONFIG_HOME:-~/.config}/radb/radb.toml`
+3. Launch TUI with `General`, `Profiles`, and `Discovery` views
+
+If `radb.toml` is missing, `radb` and `radb <alias>` will stop and ask you to run `radb setup`.
+
+## Shell Modes
+
+- `radb` starts an empty shim shell and shows prompt prefix `(radb)`.
+- `radb <alias>` activates the alias and shows `(radb:<alias>)`.
+- In shell, run `chdev <alias>` to switch alias in the same shell session.
+- Run `deactivate` to leave the shell and cleanup runtime resources.
+
+## Alias Environment Behavior
+
+In alias shell:
+
+- `adb` commands without explicit target get `-s <resolved_target>` injected automatically.
+- Explicit target options (`-s`, `-d`, `-e`, `-t`) are preserved as-is.
+- `adb devices` and `adb devices -l` are filtered to only show the active target.
+
+## Profile Types
+
+`radb.toml` supports:
+
+1. `usb`: persistent USB serial
+2. `tcp-direct`: persistent `host:port`
+3. `tcp-forward`: persistent upstream + `remote_port` (no persisted random localhost port)
+
+Example:
+
+```toml
+version = 1
+adb_path = "/opt/homebrew/bin/adb"
+default_shell = "zsh"
+
+[profiles.test_dev_1]
+kind = "usb"
+serial = "R3CT30XXXX"
+
+[profiles.lab_wifi]
+kind = "tcp-direct"
+host = "192.168.10.23"
+port = 5555
+
+[profiles.box_debug]
+kind = "tcp-forward"
+remote_port = 5555
+
+[profiles.box_debug.via]
+kind = "usb"
+serial = "R3CT30XXXX"
+```
+
+## Forward Profile Lifecycle
+
+When a `tcp-forward` alias is activated:
+
+1. Resolve and connect upstream if needed
+2. Allocate random local port
+3. Run `adb -s <upstream> forward tcp:<local> tcp:<remote_port>`
+4. Run `adb connect 127.0.0.1:<local>`
+5. Use `127.0.0.1:<local>` as active target
+
+On alias switch or shell exit, `radb` performs best-effort cleanup:
+
+- `adb disconnect 127.0.0.1:<local>`
+- `adb -s <upstream> forward --remove tcp:<local>`

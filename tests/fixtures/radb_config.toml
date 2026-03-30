@@ -1,0 +1,20 @@
+version = 1
+adb_path = "/usr/bin/adb"
+default_shell = "zsh"
+
+[profiles.usb_dev]
+kind = "usb"
+serial = "R3CT30XXXX"
+
+[profiles.tcp_dev]
+kind = "tcp-direct"
+host = "192.168.10.23"
+port = 5555
+
+[profiles.forward_dev]
+kind = "tcp-forward"
+remote_port = 5555
+
+[profiles.forward_dev.via]
+kind = "usb"
+serial = "R3CT30XXXX"
