@@ -14,7 +14,9 @@ use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::adb::Adb;
-use crate::config::{DeviceProfile, RadbConfig, UpstreamRef, validate_alias};
+use crate::config::{
+    DeviceProfile, RadbConfig, UpstreamRef, find_alias_command_conflict, validate_alias,
+};
 use crate::discovery::{
     DiscoveredProfile, ImportOutcome, discover_live_profiles, ensure_unique_alias,
     import_single_profile,
@@ -661,6 +663,13 @@ fn render_discovery(state: &UiState, config: &RadbConfig) -> Paragraph<'static> 
 fn save_profile_editor(config: &mut RadbConfig, editor: &ProfileEditor) -> Result<String> {
     let alias = editor.alias.trim().to_string();
     validate_alias(&alias)?;
+    if let Some(conflict) = find_alias_command_conflict(
+        config.profiles.keys().map(|value| value.as_str()),
+        &alias,
+        editor.original_alias.as_deref(),
+    ) {
+        bail!("别名命令名冲突: {alias} 与 {conflict}");
+    }
     let profile = build_profile_from_editor(editor)?;
 
     if let Some(existing_alias) = &editor.original_alias {

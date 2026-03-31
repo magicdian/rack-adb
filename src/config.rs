@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILE_NAME: &str = "radb.toml";
 pub const SUPPORTED_VERSION: u32 = 1;
+const RESERVED_ALIAS_COMMANDS: [&str; 4] = ["adb", "radb", "chdev", "deactivate"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RadbConfig {
@@ -101,6 +102,17 @@ impl RadbConfig {
             profile
                 .validate()
                 .with_context(|| format!("invalid profile '{alias}'"))?;
+
+            if let Some(conflict) = find_alias_command_conflict(
+                self.profiles.keys().map(|value| value.as_str()),
+                alias,
+                Some(alias.as_str()),
+            ) {
+                bail!(
+                    "alias '{alias}' conflicts with existing command alias '{conflict}' \
+                     (command names are case-insensitive)"
+                );
+            }
         }
 
         Ok(())
@@ -189,10 +201,47 @@ pub fn validate_alias(alias: &str) -> Result<()> {
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
     {
-        bail!("alias '{alias}' contains unsupported characters");
+        bail!("alias '{alias}' contains unsupported characters for command-safe alias names");
+    }
+
+    if is_reserved_alias_command(trimmed) {
+        bail!("alias '{alias}' conflicts with reserved radb command name");
     }
 
     Ok(())
+}
+
+pub fn find_alias_command_conflict<'a, I>(
+    existing_aliases: I,
+    candidate: &str,
+    skip_exact: Option<&str>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let candidate_cmd = alias_command_name(candidate);
+    let skip_exact = skip_exact.unwrap_or_default();
+    for existing in existing_aliases {
+        if existing == skip_exact {
+            continue;
+        }
+        if alias_command_name(existing) == candidate_cmd {
+            return Some(existing.to_string());
+        }
+    }
+    None
+}
+
+fn alias_command_name(alias: &str) -> String {
+    alias.trim().to_ascii_lowercase()
+}
+
+fn is_reserved_alias_command(alias: &str) -> bool {
+    let command_name = alias_command_name(alias);
+    RESERVED_ALIAS_COMMANDS
+        .iter()
+        .any(|reserved| *reserved == command_name)
+        || command_name.starts_with("__internal")
 }
 
 #[cfg(test)]
@@ -233,5 +282,25 @@ serial = "R3CT30XXXX"
     fn rejects_invalid_alias() {
         assert!(validate_alias("bad alias").is_err());
         assert!(validate_alias("good_alias").is_ok());
+        assert!(validate_alias("adb").is_err());
+    }
+
+    #[test]
+    fn rejects_command_name_collisions() {
+        let mut config = RadbConfig::new("/usr/bin/adb".to_string());
+        config.profiles.insert(
+            "box_debug".to_string(),
+            DeviceProfile::Usb {
+                serial: "R3CT30XXXX".to_string(),
+            },
+        );
+        config.profiles.insert(
+            "Box_Debug".to_string(),
+            DeviceProfile::Usb {
+                serial: "R3CT30YYYY".to_string(),
+            },
+        );
+
+        assert!(config.validate().is_err());
     }
 }

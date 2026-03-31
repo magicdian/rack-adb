@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-pub fn write_shim_script(dir: &Path, radb_exe: &Path) -> Result<PathBuf> {
+pub fn write_shim_scripts(
+    dir: &Path,
+    radb_exe: &Path,
+    aliases: impl IntoIterator<Item = String>,
+) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create shim directory {}", dir.display()))?;
     let script_path = dir.join("adb");
@@ -12,15 +16,30 @@ pub fn write_shim_script(dir: &Path, radb_exe: &Path) -> Result<PathBuf> {
         "#!/usr/bin/env bash\nexec \"{}\" __internal-adb \"$@\"\n",
         radb_exe.display()
     );
-    fs::write(&script_path, script)
-        .with_context(|| format!("failed to write shim script {}", script_path.display()))?;
-    let mut perms = fs::metadata(&script_path)
-        .with_context(|| format!("failed to inspect {}", script_path.display()))?
+    write_executable_script(&script_path, &script)?;
+
+    for alias in aliases {
+        let alias_script_path = dir.join(&alias);
+        let alias_script = format!(
+            "#!/usr/bin/env bash\nexec \"{}\" __internal-alias-adb \"{}\" \"$@\"\n",
+            radb_exe.display(),
+            alias
+        );
+        write_executable_script(&alias_script_path, &alias_script)?;
+    }
+    Ok(script_path)
+}
+
+fn write_executable_script(path: &Path, content: &str) -> Result<()> {
+    fs::write(path, content)
+        .with_context(|| format!("failed to write shim script {}", path.display()))?;
+    let mut perms = fs::metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?
         .permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms)
-        .with_context(|| format!("failed to set executable bit on {}", script_path.display()))?;
-    Ok(script_path)
+    fs::set_permissions(path, perms)
+        .with_context(|| format!("failed to set executable bit on {}", path.display()))?;
+    Ok(())
 }
 
 pub fn has_explicit_target(args: &[String]) -> bool {
@@ -103,6 +122,7 @@ fn takes_value(flag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn detects_explicit_target_flags() {
@@ -127,5 +147,29 @@ mod tests {
         let filtered = filter_devices_output(raw, "R3CT30XXXX");
         assert!(filtered.contains("R3CT30XXXX"));
         assert!(!filtered.contains("192.168.10.23:5555"));
+    }
+
+    #[test]
+    fn writes_alias_command_shims() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let adb_shim = write_shim_scripts(
+            dir.path(),
+            Path::new("/usr/local/bin/radb"),
+            vec!["8676_android".to_string(), "box_debug".to_string()],
+        )
+        .expect("write shims");
+        assert!(adb_shim.exists());
+        assert!(dir.path().join("8676_android").exists());
+        assert!(dir.path().join("box_debug").exists());
+
+        let alias_content =
+            fs::read_to_string(dir.path().join("8676_android")).expect("read alias script");
+        assert!(alias_content.contains("__internal-alias-adb \"8676_android\""));
+
+        let mode = fs::metadata(dir.path().join("8676_android"))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
     }
 }

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
 use crate::adb::Adb;
-use crate::adb_shim::write_shim_script;
+use crate::adb_shim::write_shim_scripts;
 use crate::config::{DeviceProfile, RadbConfig};
 use crate::discovery::{ForwardEntry, parse_devices_output, parse_forward_output};
 use crate::transport::ResolvedTransport;
@@ -39,11 +39,20 @@ pub fn detect_shell(explicit: Option<&str>, config_default: Option<&str>) -> She
     ShellKind::Zsh
 }
 
-pub fn launch_shell(adb: &Adb, shell_kind: ShellKind, initial_alias: Option<&str>) -> Result<()> {
+pub fn launch_shell(
+    config: &RadbConfig,
+    adb: &Adb,
+    shell_kind: ShellKind,
+    initial_alias: Option<&str>,
+) -> Result<()> {
     let radb_exe = std::env::current_exe().context("failed to resolve current executable path")?;
     let temp = tempfile::tempdir().context("failed to create temporary shell workspace")?;
     let shim_dir = temp.path().join("bin");
-    write_shim_script(&shim_dir, &radb_exe)?;
+    write_shim_scripts(
+        &shim_dir,
+        &radb_exe,
+        config.profiles.keys().cloned().collect::<Vec<_>>(),
+    )?;
 
     let init_path = write_init_script(
         &temp,
@@ -211,8 +220,17 @@ fi
     script.push_str(&format!(
         r#"
 chdev() {{
-  if [ -z "${{1:-}}" ]; then
-    echo "usage: chdev <alias>" >&2
+  if [ "${{1:-}}" = "--clear" ]; then
+    if [ "$#" -ne 1 ]; then
+      echo "usage: chdev --clear" >&2
+      return 1
+    fi
+    "{radb}" __internal-cleanup >/dev/null 2>&1 || true
+    eval "$("{radb}" __internal-deactivate)"
+    return 0
+  fi
+  if [ "$#" -ne 1 ] || [ -z "${{1:-}}" ]; then
+    echo "usage: chdev <alias> | chdev --clear" >&2
     return 1
   fi
   "{radb}" __internal-cleanup >/dev/null 2>&1 || true
@@ -233,7 +251,7 @@ trap '"{radb}" __internal-cleanup >/dev/null 2>&1 || true' EXIT
     match shell_kind {
         ShellKind::Bash => {
             script.push_str(&format!(
-                "complete -W \"$({} __internal-complete)\" chdev\n",
+                "complete -W \"--clear $({} __internal-complete)\" chdev\n",
                 radb_exe.display()
             ));
         }
@@ -245,6 +263,8 @@ _radb_chdev_complete() {{
   local line alias device_state
   local -a aliases
   local -a descriptions
+  aliases+=("--clear")
+  descriptions+=("--clear -- reset to (radb)")
   while IFS=$'\t' read -r alias device_state; do
     [ -z "$alias" ] && continue
     aliases+=("$alias")
@@ -412,5 +432,23 @@ mod tests {
 
         let status = profile_status(&profile, &online_targets, &forwards);
         assert_eq!(status, "online");
+    }
+
+    #[test]
+    fn init_script_supports_chdev_clear() {
+        let temp = tempfile::tempdir().expect("temp");
+        let init_path = write_init_script(
+            &temp,
+            ShellKind::Zsh,
+            Path::new("/usr/bin/adb"),
+            Path::new("/usr/local/bin/radb"),
+            temp.path(),
+            None,
+        )
+        .expect("init");
+        let content = fs::read_to_string(init_path).expect("read");
+        assert!(content.contains("chdev --clear"));
+        assert!(content.contains("__internal-deactivate"));
+        assert!(content.contains("--clear -- reset to (radb)"));
     }
 }

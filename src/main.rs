@@ -13,7 +13,7 @@ use radb::setup_tui::run_setup_tui;
 use radb::shell::{
     activation_snippet, completion_items, deactivate_snippet, detect_shell, launch_shell,
 };
-use radb::transport::{cleanup_from_env, resolve_alias_transport};
+use radb::transport::{cleanup_from_env, cleanup_runtime, resolve_alias_transport};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +36,12 @@ enum Commands {
     Setup,
     #[command(name = "__internal-adb", hide = true)]
     InternalAdb {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(name = "__internal-alias-adb", hide = true)]
+    InternalAliasAdb {
+        alias: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -69,6 +75,10 @@ fn run() -> Result<()> {
         Some(Commands::Setup) => cmd_setup(),
         Some(Commands::InternalAdb { args }) => {
             let code = cmd_internal_adb(args)?;
+            std::process::exit(code);
+        }
+        Some(Commands::InternalAliasAdb { alias, args }) => {
+            let code = cmd_internal_alias_adb(&alias, args)?;
             std::process::exit(code);
         }
         Some(Commands::InternalActivate { alias }) => cmd_internal_activate(&alias),
@@ -107,7 +117,7 @@ fn cmd_enter_shell(alias: Option<&str>, shell_override: Option<&str>) -> Result<
     let adb = Adb::new(&config.adb_path);
     let shell_kind = detect_shell(shell_override, config.default_shell.as_deref());
 
-    launch_shell(&adb, shell_kind, alias)?;
+    launch_shell(&config, &adb, shell_kind, alias)?;
     Ok(())
 }
 
@@ -170,23 +180,44 @@ fn cmd_internal_adb(args: Vec<String>) -> Result<i32> {
     }
 
     let resolved_target = active_target.expect("checked above");
-    if is_devices_command(&args) {
-        let output = Command::new(&adb_path)
-            .args(&args)
+    run_alias_bound_adb(&adb_path, &args, &resolved_target)
+}
+
+fn cmd_internal_alias_adb(alias: &str, args: Vec<String>) -> Result<i32> {
+    if args.is_empty() {
+        eprintln!("usage: {alias} <adb-args...>");
+        eprintln!("hint: run `radb {alias}` to enter an interactive alias shell");
+        return Ok(1);
+    }
+
+    let config = RadbConfig::load()?;
+    let adb_path = PathBuf::from(&config.adb_path);
+    let adb = Adb::new(&config.adb_path);
+    let transport = resolve_alias_transport(&config, alias, &adb)?;
+
+    let run_result = run_alias_bound_adb(&adb_path, &args, &transport.resolved_target);
+    cleanup_runtime(&adb, &transport);
+    run_result
+}
+
+fn run_alias_bound_adb(adb_path: &PathBuf, args: &[String], resolved_target: &str) -> Result<i32> {
+    if is_devices_command(args) {
+        let output = Command::new(adb_path)
+            .args(args)
             .output()
             .with_context(|| format!("failed to run adb at {}", adb_path.display()))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        print!("{}", filter_devices_output(&stdout, &resolved_target));
+        print!("{}", filter_devices_output(&stdout, resolved_target));
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
         return Ok(output.status.code().unwrap_or(1));
     }
 
-    let rewritten = if has_explicit_target(&args) {
-        args
+    let rewritten = if has_explicit_target(args) {
+        args.to_vec()
     } else {
-        rewrite_args_for_alias(&args, &resolved_target)
+        rewrite_args_for_alias(args, resolved_target)
     };
-    run_passthrough_status(&adb_path, &rewritten)
+    run_passthrough_status(adb_path, &rewritten)
 }
 
 fn run_passthrough_status(adb_path: &PathBuf, args: &[String]) -> Result<i32> {

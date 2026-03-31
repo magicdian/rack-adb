@@ -29,7 +29,12 @@ If `radb.toml` is missing, `radb` and `radb <alias>` will stop and ask you to ru
 - `radb` starts an empty shim shell and shows prompt prefix `(radb)`.
 - `radb <alias>` activates the alias and shows `(radb:<alias>)`.
 - In shell, run `chdev <alias>` to switch alias in the same shell session.
+- In shell, run `chdev --clear` to return to `(radb)` without leaving the current shell.
 - Run `deactivate` to leave the shell and cleanup runtime resources.
+- In shell, each alias is also a command entrypoint: `<alias> <adb-args...>` (for example `8676_android shell`).
+
+Alias command entrypoints are generated when a `radb` shell starts. If `radb.toml` changes in another
+terminal, reopen `radb` shell to refresh the alias command list.
 
 ## Alias Environment Behavior
 
@@ -38,6 +43,18 @@ In alias shell:
 - `adb` commands without explicit target get `-s <resolved_target>` injected automatically.
 - Explicit target options (`-s`, `-d`, `-e`, `-t`) are preserved as-is.
 - `adb devices` and `adb devices -l` are filtered to only show the active target.
+
+For direct alias commands (for example `8676_android shell`), `radb` resolves transport for that one call,
+applies the same target injection and `devices` filtering behavior, then releases runtime ownership after the command exits.
+
+## Alias Naming Rules
+
+Aliases are command-safe names:
+
+- Allowed characters: ASCII letters, digits, `_`, `-`
+- Spaces and other special characters are rejected
+- Reserved names are rejected: `adb`, `radb`, `chdev`, `deactivate`, and `__internal*`
+- Alias command names are case-insensitive for conflict checks (for example `box_debug` conflicts with `Box_Debug`)
 
 ## Profile Types
 

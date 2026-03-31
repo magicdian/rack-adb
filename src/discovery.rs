@@ -4,7 +4,9 @@ use anyhow::Result;
 use regex::Regex;
 
 use crate::adb::Adb;
-use crate::config::{DeviceProfile, RadbConfig, UpstreamRef, validate_alias};
+use crate::config::{
+    DeviceProfile, RadbConfig, UpstreamRef, find_alias_command_conflict, validate_alias,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
@@ -194,12 +196,26 @@ pub fn import_single_profile(
 }
 
 pub fn ensure_unique_alias(config: &RadbConfig, base: &str) -> String {
-    if !config.profiles.contains_key(base) {
+    if !config.profiles.contains_key(base)
+        && find_alias_command_conflict(
+            config.profiles.keys().map(|value| value.as_str()),
+            base,
+            None,
+        )
+        .is_none()
+    {
         return base.to_string();
     }
     for i in 1.. {
         let candidate = format!("{base}_{i}");
-        if !config.profiles.contains_key(&candidate) {
+        if !config.profiles.contains_key(&candidate)
+            && find_alias_command_conflict(
+                config.profiles.keys().map(|value| value.as_str()),
+                &candidate,
+                None,
+            )
+            .is_none()
+        {
             return candidate;
         }
     }
@@ -351,5 +367,19 @@ R3CT30XXXX	device product:foo model:bar
             config.profiles.get("tcp_lab"),
             Some(DeviceProfile::TcpDirect { port: 5566, .. })
         ));
+    }
+
+    #[test]
+    fn ensure_unique_alias_avoids_case_insensitive_command_collision() {
+        let mut config = RadbConfig::new("/usr/bin/adb".to_string());
+        config.profiles.insert(
+            "box_debug".to_string(),
+            DeviceProfile::Usb {
+                serial: "R3CT30XXXX".to_string(),
+            },
+        );
+
+        let alias = ensure_unique_alias(&config, "Box_Debug");
+        assert_eq!(alias, "Box_Debug_1");
     }
 }
