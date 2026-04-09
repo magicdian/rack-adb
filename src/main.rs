@@ -1,18 +1,17 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use radb::adb::Adb;
-use radb::adb_shim::{
-    filter_devices_output, has_explicit_target, is_devices_command, rewrite_args_for_alias,
-};
+use radb::adb_exec::{ExecIoMode, run_alias_bound_adb, run_plain_adb};
 use radb::config::{RadbConfig, config_file_path};
+use radb::interactive_session::generate_session_id;
+#[cfg(windows)]
+use radb::repl::run_windows_repl;
 use radb::setup_tui::run_setup_tui;
-use radb::shell::{
-    activation_snippet, completion_items, deactivate_snippet, detect_shell, launch_shell,
-};
+use radb::shell::{activation_snippet, completion_items, deactivate_snippet};
+#[cfg(not(windows))]
+use radb::shell::{detect_shell, launch_shell};
 use radb::transport::{cleanup_from_env, cleanup_runtime, resolve_alias_transport};
 
 #[derive(Debug, Parser)]
@@ -114,11 +113,20 @@ fn cmd_setup() -> Result<()> {
 
 fn cmd_enter_shell(alias: Option<&str>, shell_override: Option<&str>) -> Result<()> {
     let config = RadbConfig::load()?;
-    let adb = Adb::new(&config.adb_path);
-    let shell_kind = detect_shell(shell_override, config.default_shell.as_deref());
 
-    launch_shell(&config, &adb, shell_kind, alias)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        let _ = shell_override;
+        return run_windows_repl(config, alias);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let adb = Adb::new(&config.adb_path);
+        let shell_kind = detect_shell(shell_override, config.default_shell.as_deref());
+        launch_shell(&config, &adb, shell_kind, alias)?;
+        Ok(())
+    }
 }
 
 fn cmd_internal_activate(alias: &str) -> Result<()> {
@@ -154,12 +162,7 @@ fn cmd_internal_complete(with_status: bool) -> Result<()> {
 }
 
 fn cmd_internal_session_id() -> Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let nonce: u64 = rand::random();
-    println!("radb-{now:x}-{nonce:016x}");
+    println!("{}", generate_session_id());
     Ok(())
 }
 
@@ -176,11 +179,17 @@ fn cmd_internal_adb(args: Vec<String>) -> Result<i32> {
 
     let active_target = std::env::var("RADB_ACTIVE_TARGET").ok();
     if active_target.as_deref().unwrap_or_default().is_empty() {
-        return run_passthrough_status(&adb_path, &args);
+        return Ok(run_plain_adb(&adb_path, &args, ExecIoMode::Inherit)?.status);
     }
 
     let resolved_target = active_target.expect("checked above");
-    run_alias_bound_adb(&adb_path, &args, &resolved_target)
+    Ok(run_alias_bound_adb(
+        &adb_path,
+        &args,
+        &resolved_target,
+        ExecIoMode::Inherit,
+    )?
+    .status)
 }
 
 fn cmd_internal_alias_adb(alias: &str, args: Vec<String>) -> Result<i32> {
@@ -195,40 +204,15 @@ fn cmd_internal_alias_adb(alias: &str, args: Vec<String>) -> Result<i32> {
     let adb = Adb::new(&config.adb_path);
     let transport = resolve_alias_transport(&config, alias, &adb)?;
 
-    let run_result = run_alias_bound_adb(&adb_path, &args, &transport.resolved_target);
+    let run_result = run_alias_bound_adb(
+        &adb_path,
+        &args,
+        &transport.resolved_target,
+        ExecIoMode::Inherit,
+    )
+    .map(|outcome| outcome.status);
     cleanup_runtime(&adb, &transport);
     run_result
-}
-
-fn run_alias_bound_adb(adb_path: &PathBuf, args: &[String], resolved_target: &str) -> Result<i32> {
-    if is_devices_command(args) {
-        let output = Command::new(adb_path)
-            .args(args)
-            .output()
-            .with_context(|| format!("failed to run adb at {}", adb_path.display()))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        print!("{}", filter_devices_output(&stdout, resolved_target));
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        return Ok(output.status.code().unwrap_or(1));
-    }
-
-    let rewritten = if has_explicit_target(args) {
-        args.to_vec()
-    } else {
-        rewrite_args_for_alias(args, resolved_target)
-    };
-    run_passthrough_status(adb_path, &rewritten)
-}
-
-fn run_passthrough_status(adb_path: &PathBuf, args: &[String]) -> Result<i32> {
-    let status = Command::new(adb_path)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("failed to run adb at {}", adb_path.display()))?;
-    Ok(status.code().unwrap_or(1))
 }
 
 fn find_adb_path() -> Result<PathBuf> {

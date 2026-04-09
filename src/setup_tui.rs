@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -265,6 +265,9 @@ fn run_loop(
 
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
+                if !matches!(key.kind, KeyEventKind::Press) {
+                    continue;
+                }
                 if handle_key(key.code, config, adb, state)? {
                     break;
                 }
@@ -312,10 +315,18 @@ fn handle_general_key(code: KeyCode, config: &mut RadbConfig, state: &mut UiStat
             }
         },
         KeyCode::Char('b') => {
+            if cfg!(windows) {
+                state.message = "Windows 默认使用 REPL 交互模式，已忽略 bash 默认项".to_string();
+                return;
+            }
             config.default_shell = Some("bash".to_string());
             state.message = "默认 shell 已切换为 bash".to_string();
         }
         KeyCode::Char('z') => {
+            if cfg!(windows) {
+                state.message = "Windows 默认使用 REPL 交互模式，已忽略 zsh 默认项".to_string();
+                return;
+            }
             config.default_shell = Some("zsh".to_string());
             state.message = "默认 shell 已切换为 zsh".to_string();
         }
@@ -498,7 +509,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, config: &RadbConfig, state: &UiState)
 
     let footer = Paragraph::new(Text::from(vec![
         Line::from("快捷键: Tab/←→切页, q/Esc退出并保存"),
-        Line::from("General: a自动发现adb b默认bash z默认zsh"),
+        Line::from("General: a自动发现adb b默认bash z默认zsh (Windows 默认 REPL)"),
         Line::from(
             "Profiles: a手动新增 Enter编辑 d删除 j/k移动; 编辑中: Enter保存 Esc取消 Tab/↑↓切字段 ←/→切类型",
         ),
@@ -517,6 +528,7 @@ fn render_general(config: &RadbConfig) -> Paragraph<'static> {
             "default_shell: {}",
             config.default_shell.as_deref().unwrap_or("未设置")
         )),
+        Line::from("Windows 上默认进入 radb REPL，default_shell 仅在 Unix 生效。"),
         Line::from(""),
         Line::from("该页面用于首次引导和基础配置。"),
     ]))

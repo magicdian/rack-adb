@@ -1,8 +1,9 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 pub fn write_shim_scripts(
     dir: &Path,
@@ -33,12 +34,15 @@ pub fn write_shim_scripts(
 fn write_executable_script(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content)
         .with_context(|| format!("failed to write shim script {}", path.display()))?;
-    let mut perms = fs::metadata(path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms)
-        .with_context(|| format!("failed to set executable bit on {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(path)
+            .with_context(|| format!("failed to inspect {}", path.display()))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)
+            .with_context(|| format!("failed to set executable bit on {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -122,6 +126,7 @@ fn takes_value(flag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -166,10 +171,13 @@ mod tests {
             fs::read_to_string(dir.path().join("8676_android")).expect("read alias script");
         assert!(alias_content.contains("__internal-alias-adb \"8676_android\""));
 
-        let mode = fs::metadata(dir.path().join("8676_android"))
-            .expect("meta")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o111, 0o111);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(dir.path().join("8676_android"))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
     }
 }

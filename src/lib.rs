@@ -1,7 +1,10 @@
 pub mod adb;
+pub mod adb_exec;
 pub mod adb_shim;
 pub mod config;
 pub mod discovery;
+pub mod interactive_session;
+pub mod repl;
 pub mod setup_tui;
 pub mod shell;
 pub mod transport;

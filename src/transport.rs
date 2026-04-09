@@ -1,4 +1,4 @@
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -16,6 +16,7 @@ use crate::discovery::{parse_devices_output, parse_forward_output};
 
 const ENV_SESSION_ID: &str = "RADB_SESSION_ID";
 const ENV_SHELL_PID: &str = "RADB_SHELL_PID";
+const ENV_HOST_KIND: &str = "RADB_HOST_KIND";
 const ENV_FORWARD_RUNTIME_KEY: &str = "RADB_FORWARD_RUNTIME_KEY";
 const ENV_FORWARD_LOCAL_PORT: &str = "RADB_FORWARD_LOCAL_PORT";
 const ENV_FORWARD_REMOTE_PORT: &str = "RADB_FORWARD_REMOTE_PORT";
@@ -44,6 +45,8 @@ pub struct ResolvedTransport {
 struct RuntimeOwner {
     session_id: String,
     pid: u32,
+    #[serde(default)]
+    host_kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,8 +56,23 @@ struct SharedForwardRuntime {
     remote_port: u16,
     local_port: u16,
     resolved_target: String,
-    origin: String,
+    #[serde(default)]
+    origin: RuntimeOrigin,
     owners: Vec<RuntimeOwner>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum RuntimeOrigin {
+    #[serde(rename = "managed", alias = "created", alias = "reused", alias = "recovered")]
+    Managed,
+    #[serde(rename = "external")]
+    External,
+}
+
+impl Default for RuntimeOrigin {
+    fn default() -> Self {
+        Self::Managed
+    }
 }
 
 trait AdbOps {
@@ -159,21 +177,21 @@ fn acquire_shared_runtime<A: AdbOps + ?Sized>(
     let _lock = acquire_runtime_lock(&lock_path)?;
 
     let existing = load_runtime_registry(&runtime_path)?;
+    let mut existing_local_port = None;
     if let Some(mut runtime) = existing {
+        existing_local_port = Some(runtime.local_port);
         prune_stale_owners(&mut runtime.owners);
 
         if runtime.upstream_target == upstream_target && runtime.remote_port == remote_port {
             match runtime_health(adb, &runtime)? {
                 RuntimeHealth::Healthy => {
                     upsert_owner(&mut runtime.owners, owner);
-                    runtime.origin = "reused".to_string();
                     save_runtime_registry(&runtime_path, &runtime)?;
                     return Ok(runtime);
                 }
                 RuntimeHealth::Offline => {
                     if recover_offline_runtime(adb, &runtime)? {
                         upsert_owner(&mut runtime.owners, owner);
-                        runtime.origin = "recovered".to_string();
                         save_runtime_registry(&runtime_path, &runtime)?;
                         return Ok(runtime);
                     }
@@ -185,6 +203,34 @@ fn acquire_shared_runtime<A: AdbOps + ?Sized>(
         // Existing runtime entry is stale or unrecoverable; attempt best-effort cleanup
         // before rebuilding to avoid accumulating dead forwards.
         cleanup_runtime_entry(adb, &runtime);
+    }
+
+    if let Some(candidate) = select_external_candidate(
+        adb,
+        upstream_target,
+        remote_port,
+        existing_local_port,
+    )? {
+        match candidate.health {
+            ExternalCandidateHealth::Healthy => {
+                let mut owners = Vec::new();
+                upsert_owner(&mut owners, owner);
+                let runtime = SharedForwardRuntime {
+                    key: key.to_string(),
+                    upstream_target: upstream_target.to_string(),
+                    remote_port,
+                    local_port: candidate.local_port,
+                    resolved_target: candidate.resolved_target,
+                    origin: RuntimeOrigin::External,
+                    owners,
+                };
+                save_runtime_registry(&runtime_path, &runtime)?;
+                return Ok(runtime);
+            }
+            ExternalCandidateHealth::Offline => {
+                let _ = adb.disconnect(&candidate.resolved_target);
+            }
+        }
     }
 
     let local_port = find_free_local_port()?;
@@ -202,7 +248,7 @@ fn acquire_shared_runtime<A: AdbOps + ?Sized>(
         remote_port,
         local_port,
         resolved_target,
-        origin: "created".to_string(),
+        origin: RuntimeOrigin::Managed,
         owners,
     };
     save_runtime_registry(&runtime_path, &runtime)?;
@@ -265,7 +311,7 @@ fn release_shared_runtime<A: AdbOps + ?Sized>(adb: &A, key: &str, owner: &Runtim
     };
 
     prune_stale_owners(&mut runtime.owners);
-    runtime.owners.retain(|existing| existing != owner);
+    runtime.owners.retain(|existing| !same_owner(existing, owner));
 
     if !runtime.owners.is_empty() {
         let _ = save_runtime_registry(&runtime_path, &runtime);
@@ -277,6 +323,9 @@ fn release_shared_runtime<A: AdbOps + ?Sized>(adb: &A, key: &str, owner: &Runtim
 }
 
 fn cleanup_runtime_entry<A: AdbOps + ?Sized>(adb: &A, runtime: &SharedForwardRuntime) {
+    if runtime.origin != RuntimeOrigin::Managed {
+        return;
+    }
     let _ = adb.disconnect(&runtime.resolved_target);
     let args = vec![
         "-s".to_string(),
@@ -337,11 +386,80 @@ fn recover_offline_runtime<A: AdbOps + ?Sized>(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalCandidateHealth {
+    Healthy,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalCandidate {
+    local_port: u16,
+    resolved_target: String,
+    health: ExternalCandidateHealth,
+}
+
+fn select_external_candidate<A: AdbOps + ?Sized>(
+    adb: &A,
+    upstream_target: &str,
+    remote_port: u16,
+    exclude_local_port: Option<u16>,
+) -> Result<Option<ExternalCandidate>> {
+    let devices = adb.run_stdout_raw(vec!["devices".to_string()])?;
+    let device_states: HashMap<String, String> = parse_devices_output(&devices)
+        .into_iter()
+        .map(|device| (device.target, device.state))
+        .collect();
+
+    let forwards = adb
+        .run_stdout_raw(vec!["forward".to_string(), "--list".to_string()])
+        .unwrap_or_default();
+    let mut healthy = Vec::new();
+    let mut offline = Vec::new();
+
+    for entry in parse_forward_output(&forwards).into_iter().filter(|entry| {
+        entry.upstream_target == upstream_target && entry.remote_port == remote_port
+    }) {
+        if exclude_local_port == Some(entry.local_port) {
+            continue;
+        }
+        let resolved_target = format!("127.0.0.1:{}", entry.local_port);
+        match device_states.get(&resolved_target).map(String::as_str) {
+            Some("device") => healthy.push(ExternalCandidate {
+                local_port: entry.local_port,
+                resolved_target,
+                health: ExternalCandidateHealth::Healthy,
+            }),
+            Some("offline") => offline.push(ExternalCandidate {
+                local_port: entry.local_port,
+                resolved_target,
+                health: ExternalCandidateHealth::Offline,
+            }),
+            _ => {}
+        }
+    }
+
+    healthy.sort_by_key(|candidate| candidate.local_port);
+    offline.sort_by_key(|candidate| candidate.local_port);
+
+    if let Some(candidate) = healthy.into_iter().next() {
+        return Ok(Some(candidate));
+    }
+    if let Some(candidate) = offline.into_iter().next() {
+        return Ok(Some(candidate));
+    }
+    Ok(None)
+}
+
 fn upsert_owner(owners: &mut Vec<RuntimeOwner>, owner: &RuntimeOwner) {
-    if owners.iter().any(|existing| existing == owner) {
+    if owners.iter().any(|existing| same_owner(existing, owner)) {
         return;
     }
     owners.push(owner.clone());
+}
+
+fn same_owner(left: &RuntimeOwner, right: &RuntimeOwner) -> bool {
+    left.session_id == right.session_id && left.pid == right.pid
 }
 
 fn prune_stale_owners(owners: &mut Vec<RuntimeOwner>) {
@@ -353,17 +471,41 @@ fn process_is_alive(pid: u32) -> bool {
         return false;
     }
 
-    let output = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .output();
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output();
 
-    match output {
-        Ok(result) if result.status.success() => {
-            !String::from_utf8_lossy(&result.stdout).trim().is_empty()
-        }
-        // If probing fails, keep owner to avoid aggressive teardown on uncertain state.
-        Ok(_) => false,
-        Err(_) => true,
+        return match output {
+            Ok(result) if result.status.success() => {
+                !String::from_utf8_lossy(&result.stdout).trim().is_empty()
+            }
+            // If probing fails, keep owner to avoid aggressive teardown on uncertain state.
+            Ok(_) => false,
+            Err(_) => true,
+        };
+    }
+
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        return match output {
+            Ok(result) if result.status.success() => {
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                let line = stdout.trim();
+                !line.is_empty() && !line.starts_with("INFO:")
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        };
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
     }
 }
 
@@ -371,6 +513,7 @@ fn current_runtime_owner() -> RuntimeOwner {
     current_runtime_owner_optional().unwrap_or_else(|| RuntimeOwner {
         session_id: format!("legacy-{}", std::process::id()),
         pid: std::process::id(),
+        host_kind: detect_host_kind(),
     })
 }
 
@@ -387,10 +530,21 @@ fn current_runtime_owner_optional() -> Option<RuntimeOwner> {
         .filter(|value| *value > 0)
         .unwrap_or_else(std::process::id);
 
+    let host_kind = std::env::var(ENV_HOST_KIND).unwrap_or_else(|_| detect_host_kind());
+
     Some(RuntimeOwner {
         session_id: session_id.to_string(),
         pid,
+        host_kind,
     })
+}
+
+fn detect_host_kind() -> String {
+    if cfg!(windows) {
+        "windows-repl".to_string()
+    } else {
+        "unix-shim".to_string()
+    }
 }
 
 fn forward_runtime_key(upstream_target: &str, remote_port: u16) -> String {
@@ -748,6 +902,26 @@ mod tests {
     }
 
     #[test]
+    fn loads_legacy_origin_values_as_managed() {
+        let temp = tempfile::tempdir().expect("temp");
+        let runtime_path = temp.path().join("legacy.toml");
+        let raw = r#"
+key = "runtime-key"
+upstream_target = "R3CT30XXXX"
+remote_port = 5555
+local_port = 6100
+resolved_target = "127.0.0.1:6100"
+origin = "created"
+owners = []
+"#;
+        std::fs::write(&runtime_path, raw).expect("write runtime file");
+        let runtime = load_runtime_registry(&runtime_path)
+            .expect("load")
+            .expect("runtime exists");
+        assert_eq!(runtime.origin, RuntimeOrigin::Managed);
+    }
+
+    #[test]
     fn reuses_healthy_shared_runtime() {
         let _guard = env_lock();
         let temp = tempfile::tempdir().expect("temp");
@@ -765,7 +939,7 @@ mod tests {
                 remote_port: 5555,
                 local_port: 6100,
                 resolved_target: "127.0.0.1:6100".to_string(),
-                origin: "created".to_string(),
+                origin: RuntimeOrigin::Managed,
                 owners: vec![],
             },
         );
@@ -808,7 +982,7 @@ mod tests {
                 remote_port: 5555,
                 local_port: 6100,
                 resolved_target: "127.0.0.1:6100".to_string(),
-                origin: "created".to_string(),
+                origin: RuntimeOrigin::Managed,
                 owners: vec![],
             },
         );
@@ -847,6 +1021,76 @@ mod tests {
     }
 
     #[test]
+    fn adopts_external_healthy_runtime_when_registry_missing() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().expect("temp");
+        let _runtime_dir = EnvGuard::set("RADB_RUNTIME_DIR", temp.path().display().to_string());
+        let _session = EnvGuard::set(ENV_SESSION_ID, "session-ext".to_string());
+        let _shell_pid = EnvGuard::set(ENV_SHELL_PID, std::process::id().to_string());
+
+        let adb = FakeAdb::new(
+            vec!["List of devices attached\n127.0.0.1:6100\tdevice\n"],
+            vec!["R3CT30XXXX tcp:6100 tcp:5555\n"],
+        );
+        let config = test_config();
+
+        let transport =
+            resolve_alias_transport_with_adb(&config, "box_debug", &adb).expect("resolve");
+        assert_eq!(transport.resolved_target, "127.0.0.1:6100");
+
+        let calls = adb.calls();
+        assert!(calls.iter().all(|call| !call.contains("forward tcp:")));
+        assert!(calls.iter().all(|call| !call.starts_with("connect 127.0.0.1:")));
+
+        let key = forward_runtime_key("R3CT30XXXX", 5555);
+        let (runtime_path, _) = runtime_paths(&key).expect("paths");
+        let runtime = load_runtime_registry(&runtime_path)
+            .expect("load")
+            .expect("runtime exists");
+        assert_eq!(runtime.origin, RuntimeOrigin::External);
+        assert_eq!(runtime.resolved_target, "127.0.0.1:6100");
+        assert_eq!(runtime.owners.len(), 1);
+        assert_eq!(runtime.owners[0].session_id, "session-ext");
+    }
+
+    #[test]
+    fn disconnects_external_offline_then_builds_managed_runtime() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().expect("temp");
+        let _runtime_dir = EnvGuard::set("RADB_RUNTIME_DIR", temp.path().display().to_string());
+        let _session = EnvGuard::set(ENV_SESSION_ID, "session-offline".to_string());
+        let _shell_pid = EnvGuard::set(ENV_SHELL_PID, std::process::id().to_string());
+
+        let adb = FakeAdb::new(
+            vec!["List of devices attached\n127.0.0.1:6100\toffline\n"],
+            vec!["R3CT30XXXX tcp:6100 tcp:5555\n"],
+        );
+        let config = test_config();
+
+        let transport =
+            resolve_alias_transport_with_adb(&config, "box_debug", &adb).expect("resolve");
+        assert!(transport.resolved_target.starts_with("127.0.0.1:"));
+
+        let calls = adb.calls();
+        let disconnect_idx = calls
+            .iter()
+            .position(|call| call == "disconnect 127.0.0.1:6100")
+            .expect("disconnect called");
+        let forward_idx = calls
+            .iter()
+            .position(|call| call.contains("run -s R3CT30XXXX forward tcp:"))
+            .expect("forward created");
+        assert!(disconnect_idx < forward_idx);
+
+        let key = forward_runtime_key("R3CT30XXXX", 5555);
+        let (runtime_path, _) = runtime_paths(&key).expect("paths");
+        let runtime = load_runtime_registry(&runtime_path)
+            .expect("load")
+            .expect("runtime exists");
+        assert_eq!(runtime.origin, RuntimeOrigin::Managed);
+    }
+
+    #[test]
     fn cleanup_only_tears_down_on_last_owner() {
         let _guard = env_lock();
         let temp = tempfile::tempdir().expect("temp");
@@ -867,15 +1111,17 @@ mod tests {
                 remote_port: 5555,
                 local_port: 6100,
                 resolved_target: "127.0.0.1:6100".to_string(),
-                origin: "created".to_string(),
+                origin: RuntimeOrigin::Managed,
                 owners: vec![
                     RuntimeOwner {
                         session_id: "session-c".to_string(),
                         pid: std::process::id(),
+                        host_kind: "unix-shim".to_string(),
                     },
                     RuntimeOwner {
                         session_id: "session-other".to_string(),
                         pid: std::process::id(),
+                        host_kind: "unix-shim".to_string(),
                     },
                 ],
             },
@@ -918,15 +1164,17 @@ mod tests {
                 remote_port: 5555,
                 local_port: 6200,
                 resolved_target: "127.0.0.1:6200".to_string(),
-                origin: "created".to_string(),
+                origin: RuntimeOrigin::Managed,
                 owners: vec![
                     RuntimeOwner {
                         session_id: "session-d".to_string(),
                         pid: std::process::id(),
+                        host_kind: "unix-shim".to_string(),
                     },
                     RuntimeOwner {
                         session_id: "stale".to_string(),
                         pid: 0,
+                        host_kind: "unix-shim".to_string(),
                     },
                 ],
             },
@@ -942,6 +1190,43 @@ mod tests {
                 .iter()
                 .any(|call| call == "run -s R3CT30XXXX forward --remove tcp:6200")
         );
+        assert!(!runtime_path.exists());
+    }
+
+    #[test]
+    fn cleanup_external_runtime_does_not_tear_down_forward() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().expect("temp");
+        let _runtime_dir = EnvGuard::set("RADB_RUNTIME_DIR", temp.path().display().to_string());
+        let _runtime_key_guard =
+            EnvGuard::set(ENV_FORWARD_RUNTIME_KEY, "runtime-key-external".to_string());
+        let _session = EnvGuard::set(ENV_SESSION_ID, "session-external".to_string());
+        let _shell_pid = EnvGuard::set(ENV_SHELL_PID, std::process::id().to_string());
+
+        let (runtime_path, _) = runtime_paths("runtime-key-external").expect("paths");
+        write_registry(
+            &runtime_path,
+            &SharedForwardRuntime {
+                key: "runtime-key-external".to_string(),
+                upstream_target: "R3CT30XXXX".to_string(),
+                remote_port: 5555,
+                local_port: 6201,
+                resolved_target: "127.0.0.1:6201".to_string(),
+                origin: RuntimeOrigin::External,
+                owners: vec![RuntimeOwner {
+                    session_id: "session-external".to_string(),
+                    pid: std::process::id(),
+                    host_kind: "unix-shim".to_string(),
+                }],
+            },
+        );
+
+        let adb = FakeAdb::new(vec![], vec![]);
+        cleanup_from_env_with_adb(&adb);
+
+        let calls = adb.calls();
+        assert!(calls.iter().all(|call| !call.starts_with("disconnect 127.0.0.1:")));
+        assert!(calls.iter().all(|call| !call.contains("forward --remove")));
         assert!(!runtime_path.exists());
     }
 }

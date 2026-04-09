@@ -163,6 +163,7 @@ fn write_init_script(
         sh_quote(&shim_dir.display().to_string())
     ));
     script.push_str("export RADB_SHELL_PID=${RADB_SHELL_PID:-$$}\n");
+    script.push_str("export RADB_HOST_KIND=${RADB_HOST_KIND:-unix-shim}\n");
     script.push_str(&format!(
         r#"
 if [ -z "${{RADB_SESSION_ID:-}}" ]; then
